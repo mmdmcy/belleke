@@ -1,0 +1,3 @@
+// The Windows resources of belleke.exe: its icon.
+// Rebuild rsrc_windows_amd64.syso after a change: go generate ./cmd/belleke
+1 ICON "belleke.ico"

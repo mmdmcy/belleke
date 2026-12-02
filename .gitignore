@@ -12,3 +12,4 @@ private/
 *.app/
 *.syso
 .DS_Store
+!/cmd/belleke/rsrc_windows_amd64.syso

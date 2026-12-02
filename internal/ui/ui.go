@@ -4,6 +4,7 @@
 package ui
 
 import (
+	_ "embed"
 	"fmt"
 	"image/color"
 	"log"
@@ -46,9 +47,16 @@ type Window struct {
 	chatFor string
 }
 
+// iconPNG is Belleke's icon, rendered from belleke.svg at 256 px (README,
+// Icon). The app's icon is its windows' icon too.
+//
+//go:embed belleke.png
+var iconPNG []byte
+
 // Run shows the window and blocks until it closes.
 func Run(engine *call.Engine, st *store.Store, me *identity.Identity, version string) {
 	a := app.NewWithID("com.katteke.belleke")
+	a.SetIcon(fyne.NewStaticResource("belleke.png", iconPNG))
 	a.Settings().SetTheme(theme.DefaultTheme())
 	w := a.NewWindow("Belleke")
 	ui := &Window{app: a, win: w, engine: engine, store: st, me: me}

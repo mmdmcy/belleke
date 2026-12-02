@@ -81,6 +81,22 @@ macOS builds on a Mac (`go build`); Xcode's command line tools are enough.
 Linux needs the usual OpenGL and X11 headers (`libgl1-mesa-dev xorg-dev` on
 Debian/Ubuntu). Windows and macOS need nothing besides the compiler.
 
+## Icon
+
+A swinging bell with sound on both sides, drawn in `internal/ui/belleke.svg`.
+The window takes `internal/ui/belleke.png` (256 px, embedded); `belleke.exe`
+takes `cmd/belleke/belleke.ico` through `cmd/belleke/rsrc_windows_amd64.syso`,
+which Go links into every Windows amd64 build. After a change to the SVG
+(ImageMagick and MinGW's windres):
+
+```sh
+for s in 16 24 32 48 64 256; do convert -background none -density 300 \
+  internal/ui/belleke.svg -resize ${s}x$s -depth 8 -strip PNG32:/tmp/belleke-$s.png; done
+cp /tmp/belleke-256.png internal/ui/belleke.png
+convert /tmp/belleke-{16,24,32,48,64,256}.png cmd/belleke/belleke.ico
+go generate ./cmd/belleke
+```
+
 ## How it is built
 
 ```
