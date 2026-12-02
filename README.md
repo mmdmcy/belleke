@@ -83,18 +83,22 @@ Debian/Ubuntu). Windows and macOS need nothing besides the compiler.
 
 ## Icon
 
-A swinging bell with sound on both sides, drawn in `internal/ui/belleke.svg`.
-The window takes `internal/ui/belleke.png` (256 px, embedded); `belleke.exe`
+A bell with a face and a gamer headset, drawn as pixel art: by hand at 32 px
+(`cmd/belleke/belleke-32.png`, the same grid as `internal/ui/belleke.svg`)
+and at 16 px (`cmd/belleke/belleke-16.png`). The window takes
+`internal/ui/belleke.png`, the 32 px grid at 256 px (embedded); `belleke.exe`
 takes `cmd/belleke/belleke.ico` through `cmd/belleke/rsrc_windows_amd64.syso`,
-which Go links into every Windows amd64 build. After a change to the SVG
-(ImageMagick and MinGW's windres):
+which Go links into every Windows amd64 build. After a change to the grids
+(ImageMagick and MinGW's windres; larger sizes are the 32 px grid scaled with
+nearest-neighbour, so the pixels stay sharp):
 
 ```sh
-for s in 16 24 32 48 64 256; do convert -background none -density 300 \
-  internal/ui/belleke.svg -resize ${s}x$s -depth 8 -strip PNG32:/tmp/belleke-$s.png; done
-cp /tmp/belleke-256.png internal/ui/belleke.png
-convert /tmp/belleke-{16,24,32,48,64,256}.png cmd/belleke/belleke.ico
-go generate ./cmd/belleke
+cd cmd/belleke
+convert belleke-32.png -filter point -resize 256x256 PNG32:../../internal/ui/belleke.png
+for s in 24 48 64; do convert belleke-32.png -filter point -resize ${s}x$s PNG32:/tmp/belleke-$s.png; done
+convert belleke-16.png /tmp/belleke-24.png belleke-32.png /tmp/belleke-48.png \
+  /tmp/belleke-64.png ../../internal/ui/belleke.png belleke.ico
+go generate .
 ```
 
 ## How it is built

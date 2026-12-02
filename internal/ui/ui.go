@@ -47,7 +47,7 @@ type Window struct {
 	chatFor string
 }
 
-// iconPNG is Belleke's icon, rendered from belleke.svg at 256 px (README,
+// iconPNG is Belleke's icon, its 32 px pixel grid at 256 px (README,
 // Icon). The app's icon is its windows' icon too.
 //
 //go:embed belleke.png
