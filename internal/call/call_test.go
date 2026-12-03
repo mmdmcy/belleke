@@ -59,11 +59,11 @@ func TestACallFromRingToSoundToHangup(t *testing.T) {
 		b.SendFrame(frame)
 	}
 	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && (a.Received < 10 || b.Received < 10) {
+	for time.Now().Before(deadline) && (a.Received.Load() < 10 || b.Received.Load() < 10) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if a.Received < 10 || b.Received < 10 {
-		t.Fatalf("sound did not arrive both ways: %d / %d", a.Received, b.Received)
+	if a.Received.Load() < 10 || b.Received.Load() < 10 {
+		t.Fatalf("sound did not arrive both ways: %d / %d", a.Received.Load(), b.Received.Load())
 	}
 	if b.Jitter().Get() == nil {
 		t.Fatal("the receive buffer gave no frame")
@@ -109,7 +109,7 @@ func TestDeclinedAndUntrustedCalls(t *testing.T) {
 	b.Decline()
 	waitState(t, a, Idle)
 	waitState(t, b, Idle)
-	if calls := b.Store.Calls(); len(calls) != 1 || calls[0].Result != "rejected" {
-		t.Fatalf("callee log: %+v", calls)
+	if calls := b.Store.Calls(); len(calls) != 1 || calls[0].Result != "rejected" || calls[0].Start.IsZero() {
+		t.Fatalf("callee log (a declined call, with the time it rang): %+v", calls)
 	}
 }

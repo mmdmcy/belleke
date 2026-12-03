@@ -120,8 +120,8 @@ func runSelftest() error {
 		b.SendFrame(frame)
 		time.Sleep(2 * time.Millisecond)
 	}
-	if err := wait(func() bool { return a.Received >= 50 && b.Received >= 50 }); err != nil {
-		return fmt.Errorf("sound did not arrive both ways (%d/%d): %w", a.Received, b.Received, err)
+	if err := wait(func() bool { return a.Received.Load() >= 50 && b.Received.Load() >= 50 }); err != nil {
+		return fmt.Errorf("sound did not arrive both ways (%d/%d): %w", a.Received.Load(), b.Received.Load(), err)
 	}
 	if err := a.Chat("test"); err != nil {
 		return err
@@ -136,7 +136,7 @@ func runSelftest() error {
 	if calls := b.Store.Calls(); len(calls) != 1 || calls[0].Result != "answered" {
 		return fmt.Errorf("call log wrong: %+v", calls)
 	}
-	fmt.Printf("call set up, %d + %d sound frames sealed and delivered, chat and log fine\n", a.Received, b.Received)
+	fmt.Printf("call set up, %d + %d sound frames sealed and delivered, chat and log fine\n", a.Received.Load(), b.Received.Load())
 	return nil
 }
 

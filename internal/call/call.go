@@ -11,6 +11,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mmdmcy/belleke/internal/audio"
@@ -25,8 +26,8 @@ type State string
 // States.
 const (
 	Idle     State = "idle"
-	Calling  State = "calling"  // we rang them, waiting
-	Ringing  State = "ringing"  // they ring us, waiting for the person
+	Calling  State = "calling" // we rang them, waiting
+	Ringing  State = "ringing" // they ring us, waiting for the person
 	InCall   State = "in call"
 	Finished State = "finished" // briefly, before idle
 )
@@ -63,7 +64,7 @@ type Engine struct {
 	// Knock is asked when an untrusted device calls; it may trust it (true).
 	Knock func(id, name string) bool
 	// Stats for the window.
-	Sent, Received uint64
+	Sent, Received atomic.Uint64 // sound frames, counted by the audio loops, read by anyone
 }
 
 // New wires an engine; Start opens the ports.
@@ -209,6 +210,7 @@ func (e *Engine) incoming(conn net.Conn) {
 	}
 	e.session = session
 	e.outgoing = false
+	e.started = time.Now() // the ring; goLive sets the answer
 	host, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 	e.peerAddr = &net.UDPAddr{IP: net.ParseIP(host)}
 	e.mu.Unlock()
@@ -258,6 +260,7 @@ func (e *Engine) CallAddr(peerID, tcpAddr string) error {
 	e.mu.Lock()
 	e.session = session
 	e.outgoing = true
+	e.started = time.Now() // the ring; goLive sets the answer
 	host, _, _ := net.SplitHostPort(tcpAddr)
 	e.peerAddr = &net.UDPAddr{IP: net.ParseIP(host)}
 	e.mu.Unlock()
@@ -290,8 +293,7 @@ func (e *Engine) Decline() {
 	session, state := e.session, e.state
 	e.mu.Unlock()
 	if session != nil && state == Ringing {
-		_ = session.Send(wire.Message{Type: wire.MsgReject})
-		e.end("rejected")
+		e.endSession(session, "rejected", func() { _ = session.Send(wire.Message{Type: wire.MsgReject}) })
 	}
 }
 
@@ -377,12 +379,7 @@ func (e *Engine) controlLoop(session *wire.Session) {
 	for {
 		m, err := session.Receive()
 		if err != nil {
-			e.mu.Lock()
-			current := e.session == session
-			e.mu.Unlock()
-			if current {
-				e.end("hangup")
-			}
+			e.endSession(session, "hangup", nil)
 			return
 		}
 		switch m.Type {
@@ -401,10 +398,10 @@ func (e *Engine) controlLoop(session *wire.Session) {
 			}
 			e.mu.Unlock()
 		case wire.MsgReject:
-			e.end("rejected")
+			e.endSession(session, "rejected", nil)
 			return
 		case wire.MsgHangup:
-			e.end("hangup")
+			e.endSession(session, "hangup", nil)
 			return
 		case wire.MsgChat:
 			_ = e.Store.AddChat(session.PeerID, store.Chat{When: time.Now(), Mine: false, Text: m.Text})
@@ -423,7 +420,7 @@ func (e *Engine) SendFrame(frame []byte) {
 		return
 	}
 	if _, err := e.udp.WriteToUDP(session.SealAudio(frame), addr); err == nil {
-		e.Sent++
+		e.Sent.Add(1)
 	}
 }
 
@@ -456,7 +453,7 @@ func (e *Engine) udpLoop() {
 		if err != nil || len(frame) != audio.FrameBytes {
 			continue
 		}
-		e.Received++
+		e.Received.Add(1)
 		e.jitter.Put(seq, frame)
 	}
 }
@@ -474,32 +471,61 @@ func (e *Engine) logCall(peerID, result string, start time.Time, seconds int, ou
 
 func (e *Engine) end(reason string) {
 	e.mu.Lock()
-	session, device, state, started, outgoing := e.session, e.device, e.state, e.started, e.outgoing
-	e.session, e.device, e.peerAddr = nil, nil, nil
-	e.state = Idle
+	session := e.session
 	e.mu.Unlock()
+	e.endSession(session, reason, nil)
+}
+
+// endSession finishes the call on session, once. Of two paths that end the
+// same call at the same moment (a Decline, and the caller hanging up on its
+// reject), the first claims it and logs it; the other finds it taken and
+// does nothing. before runs once the call is claimed and before its
+// connection closes (the reject a Decline sends). The state turns Idle only
+// after the call is logged, so whoever waits for Idle finds the log written.
+func (e *Engine) endSession(session *wire.Session, reason string, before func()) bool {
+	if session == nil {
+		return false // no call, or another path has already claimed it
+	}
+	e.mu.Lock()
+	if e.session != session {
+		e.mu.Unlock()
+		return false
+	}
+	device, state, started, outgoing := e.device, e.state, e.started, e.outgoing
+	e.session, e.device, e.peerAddr = nil, nil, nil
+	e.mu.Unlock()
+	if before != nil {
+		before()
+	}
 	if device != nil {
 		device.Close()
 	}
-	if session != nil {
-		session.Close()
-		result, seconds := reason, 0
-		switch state {
-		case InCall:
-			result, seconds = "answered", int(time.Since(started).Seconds())
-		case Ringing:
-			if reason == "hangup" {
-				result = "missed"
-			}
-		case Calling:
-			if reason == "hangup" && !outgoing {
-				result = "missed"
-			}
+	session.Close()
+	result, seconds := reason, 0
+	switch state {
+	case InCall:
+		result, seconds = "answered", int(time.Since(started).Seconds())
+	case Ringing:
+		if reason == "hangup" {
+			result = "missed"
 		}
-		e.logCall(session.PeerID, result, started, seconds, outgoing)
-		e.emit(Event{Kind: "state", State: Finished, PeerID: session.PeerID, PeerName: session.PeerName, Text: result})
+	case Calling:
+		if reason == "hangup" && !outgoing {
+			result = "missed"
+		}
 	}
-	e.emit(Event{Kind: "state", State: Idle})
+	e.logCall(session.PeerID, result, started, seconds, outgoing)
+	e.emit(Event{Kind: "state", State: Finished, PeerID: session.PeerID, PeerName: session.PeerName, Text: result})
+	e.mu.Lock()
+	idle := e.session == nil // no new call began meanwhile
+	if idle {
+		e.state = Idle
+	}
+	e.mu.Unlock()
+	if idle {
+		e.emit(Event{Kind: "state", State: Idle})
+	}
+	return true
 }
 
 // Close stops everything.
