@@ -3,6 +3,7 @@ package wire
 import (
 	"bufio"
 	"crypto/ed25519"
+	"crypto/mlkem"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
@@ -10,32 +11,58 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mmdmcy/belleke/internal/identity"
+	"golang.org/x/crypto/curve25519"
 )
 
 // MaxControl is the largest sealed control message we read (chat is text).
 const MaxControl = 64 * 1024
 
-// Hello opens a call: the caller's name, its fresh key for this call, a nonce,
-// and a signature by its device key over all of it plus the callee's id, so
-// the callee knows who is calling and that the hello was meant for it.
+// Protocol is the version of the call handshake. Version 2 is the
+// post-quantum one (X25519 and ML-KEM-768 together); a device speaking
+// version 1 (X25519 only) is refused, with no fallback.
+const Protocol = 2
+
+// Sizes of the handshake fields.
+const (
+	NonceSize = 16
+	// MaxName is the longest name, in bytes, a hello carries.
+	MaxName = 40
+)
+
+// OldPeerRefusal is what a device on protocol 2 answers a protocol 1 hello
+// with. A protocol 1 caller shows it as "refused: ..." on its own screen.
+const OldPeerRefusal = "update Belleke on this device: the device you call only accepts the post-quantum protocol 2"
+
+// ErrOldPeer is returned by Accept when the caller speaks an older protocol.
+var ErrOldPeer = errors.New("a caller on an old Belleke (protocol 1, not post-quantum) was refused: that device must update Belleke")
+
+// Hello opens a call: the caller's name, its fresh X25519 share and ML-KEM-768
+// encapsulation key for this call, a nonce, and a signature by its device key
+// over all of it plus the callee's id, so the callee knows who is calling and
+// that the hello was meant for it.
 type Hello struct {
 	Belleke   int    `json:"belleke"`
 	ID        string `json:"id"`
 	Name      string `json:"name"`
 	Ephemeral []byte `json:"eph"`
+	KEM       []byte `json:"kem,omitempty"`
 	Nonce     []byte `json:"nonce"`
 	Signature []byte `json:"sig"`
 }
 
-// Welcome answers a hello: the callee's fresh key, signed together with the
-// caller's key and nonce.
+// Welcome answers a hello: the callee's fresh X25519 share and the ML-KEM-768
+// ciphertext for the caller's key, signed together with everything the caller
+// sent.
 type Welcome struct {
-	Ephemeral []byte `json:"eph"`
-	Signature []byte `json:"sig"`
-	Refused   string `json:"refused,omitempty"`
+	Ephemeral  []byte `json:"eph,omitempty"`
+	Ciphertext []byte `json:"ct,omitempty"`
+	Signature  []byte `json:"sig,omitempty"`
+	Refused    string `json:"refused,omitempty"`
 }
 
 // Message is one control message inside a call.
@@ -66,12 +93,71 @@ type Session struct {
 	reader    *bufio.Reader
 }
 
-func helloBytes(h *Hello, calleeID string) []byte {
-	return []byte("belleke hello v1\n" + h.ID + "\n" + calleeID + "\n" + string(h.Ephemeral) + string(h.Nonce))
+// transcript joins a label and fields, each field with its length in front,
+// so no two different handshakes give the same bytes.
+func transcript(label string, fields ...[]byte) []byte {
+	out := []byte(label)
+	for _, f := range fields {
+		out = binary.BigEndian.AppendUint32(out, uint32(len(f)))
+		out = append(out, f...)
+	}
+	return out
 }
 
+// helloBytes is what the caller signs: every field of the hello but the
+// signature, and the callee's id.
+func helloBytes(h *Hello, calleeID string) []byte {
+	return transcript("belleke hello v2\n", []byte(h.ID), []byte(calleeID), []byte(h.Name), h.Ephemeral, h.KEM, h.Nonce)
+}
+
+// welcomeBytes is what the callee signs: both ids, its own share and
+// ciphertext, and the whole signed hello (with the caller's signature).
 func welcomeBytes(w *Welcome, h *Hello, calleeID string) []byte {
-	return []byte("belleke welcome v1\n" + calleeID + "\n" + h.ID + "\n" + string(w.Ephemeral) + string(h.Ephemeral) + string(h.Nonce))
+	return transcript("belleke welcome v2\n", []byte(calleeID), []byte(h.ID), w.Ephemeral, w.Ciphertext, helloBytes(h, calleeID), h.Signature)
+}
+
+// handshakeTranscript is what the call key is bound to: both hellos.
+func handshakeTranscript(w *Welcome, h *Hello, calleeID string) []byte {
+	return transcript("belleke handshake v2\n", helloBytes(h, calleeID), welcomeBytes(w, h, calleeID))
+}
+
+// validHello checks the version and every length of a hello.
+func validHello(h *Hello) error {
+	if h.Belleke < 1 {
+		return errors.New("not a belleke hello")
+	}
+	if h.Belleke < Protocol {
+		return ErrOldPeer
+	}
+	if h.Belleke != Protocol {
+		return fmt.Errorf("unknown Belleke protocol %d", h.Belleke)
+	}
+	if len(h.Ephemeral) != curve25519.PointSize || len(h.KEM) != mlkem.EncapsulationKeySize768 ||
+		len(h.Nonce) != NonceSize || len(h.Name) > MaxName || len(h.Signature) != ed25519.SignatureSize {
+		return errors.New("not a belleke hello: wrong field length")
+	}
+	return nil
+}
+
+// validWelcome checks every length of a welcome.
+func validWelcome(w *Welcome) error {
+	if len(w.Ephemeral) != curve25519.PointSize || len(w.Ciphertext) != mlkem.CiphertextSize768 ||
+		len(w.Signature) != ed25519.SignatureSize {
+		return errors.New("not a belleke welcome: wrong field length")
+	}
+	return nil
+}
+
+// shortName cuts a name to MaxName bytes on a character boundary.
+func shortName(name string) string {
+	if len(name) <= MaxName {
+		return name
+	}
+	cut := MaxName
+	for cut > 0 && !utf8.RuneStart(name[cut]) {
+		cut--
+	}
+	return name[:cut]
 }
 
 func writeJSON(conn net.Conn, v any) error {
@@ -119,52 +205,72 @@ func Dial(addr string, me *identity.Identity, myName string, peerID string, time
 	if err != nil {
 		return nil, err
 	}
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-	eph, err := NewEphemeral()
+	s, err := dial(conn, me, myName, peerID, peerPub, timeout)
 	if err != nil {
 		conn.Close()
 		return nil, err
 	}
-	nonce := make([]byte, 16)
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		conn.Close()
+	return s, nil
+}
+
+func dial(conn net.Conn, me *identity.Identity, myName, peerID string, peerPub ed25519.PublicKey, timeout time.Duration) (*Session, error) {
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	eph, err := NewEphemeral()
+	if err != nil {
 		return nil, err
 	}
-	hello := &Hello{Belleke: 1, ID: me.ID(), Name: myName, Ephemeral: eph.Public[:], Nonce: nonce}
+	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, NonceSize)
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return nil, err
+	}
+	hello := &Hello{Belleke: Protocol, ID: me.ID(), Name: shortName(myName), Ephemeral: eph.Public[:], KEM: dk.EncapsulationKey().Bytes(), Nonce: nonce}
 	hello.Signature = me.Sign(helloBytes(hello, peerID))
 	if err := writeJSON(conn, hello); err != nil {
-		conn.Close()
 		return nil, err
 	}
 	reader := bufio.NewReader(conn)
 	raw, err := readFrame(reader)
 	if err != nil {
-		conn.Close()
-		return nil, err
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return nil, err
+		}
+		// A protocol 1 device closes the connection on a protocol 2 hello
+		// without a word.
+		return nil, fmt.Errorf("the other device hung up during call setup (%v): it may run an old Belleke (protocol 1, not post-quantum) and must update Belleke", err)
 	}
 	var welcome Welcome
 	if err := json.Unmarshal(raw, &welcome); err != nil {
-		conn.Close()
 		return nil, err
 	}
 	if welcome.Refused != "" {
-		conn.Close()
 		return nil, fmt.Errorf("refused: %s", welcome.Refused)
 	}
-	if len(welcome.Ephemeral) != 32 || !identity.Verify(peerPub, welcomeBytes(&welcome, hello, peerID), welcome.Signature) {
-		conn.Close()
+	if err := validWelcome(&welcome); err != nil {
+		return nil, err
+	}
+	if !identity.Verify(peerPub, welcomeBytes(&welcome, hello, peerID), welcome.Signature) {
 		return nil, errors.New("the other side did not prove who it is")
 	}
 	var theirs [32]byte
 	copy(theirs[:], welcome.Ephemeral)
-	key, err := eph.Agree(theirs, nonce, me.ID(), peerID)
+	xShared, err := eph.Shared(theirs)
 	if err != nil {
-		conn.Close()
+		return nil, err
+	}
+	kemShared, err := dk.Decapsulate(welcome.Ciphertext)
+	if err != nil {
+		return nil, err
+	}
+	key, err := CallKey(kemShared, xShared, nonce, handshakeTranscript(&welcome, hello, peerID))
+	if err != nil {
 		return nil, err
 	}
 	sealer, err := NewSealer(key, true)
 	if err != nil {
-		conn.Close()
 		return nil, err
 	}
 	_ = conn.SetDeadline(time.Time{})
@@ -176,54 +282,75 @@ func Dial(addr string, me *identity.Identity, myName string, peerID string, time
 type Trusted func(id string, name string) bool
 
 // Accept answers a hello on an incoming connection. Untrusted callers get a
-// refusal and nothing else: no key, no name.
+// refusal and nothing else: no key, no name. A caller on an older protocol is
+// told to update Belleke.
 func Accept(conn net.Conn, me *identity.Identity, trusted Trusted, timeout time.Duration) (*Session, error) {
+	s, err := accept(conn, me, trusted, timeout)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func accept(conn net.Conn, me *identity.Identity, trusted Trusted, timeout time.Duration) (*Session, error) {
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 	reader := bufio.NewReader(conn)
 	raw, err := readFrame(reader)
 	if err != nil {
-		conn.Close()
 		return nil, err
 	}
 	var hello Hello
-	if err := json.Unmarshal(raw, &hello); err != nil || hello.Belleke != 1 || len(hello.Ephemeral) != 32 || len(hello.Nonce) < 8 {
-		conn.Close()
+	if err := json.Unmarshal(raw, &hello); err != nil {
 		return nil, errors.New("not a belleke hello")
 	}
-	if len(hello.Name) > 40 {
-		hello.Name = hello.Name[:40]
+	// Every refusal from here on says why, so a caller on protocol 2 can
+	// tell it from the silence of a device on protocol 1. A refusal carries
+	// no key and no name.
+	if err := validHello(&hello); err != nil {
+		if errors.Is(err, ErrOldPeer) {
+			_ = writeJSON(conn, &Welcome{Refused: OldPeerRefusal})
+		} else if hello.Belleke >= Protocol {
+			_ = writeJSON(conn, &Welcome{Refused: err.Error()})
+		}
+		return nil, err
 	}
 	peerPub, err := identity.Decode(hello.ID)
 	if err != nil || !identity.Verify(peerPub, helloBytes(&hello, me.ID()), hello.Signature) {
-		conn.Close()
+		_ = writeJSON(conn, &Welcome{Refused: "the hello did not prove who sent it"})
 		return nil, errors.New("the caller did not prove who it is")
 	}
 	if !trusted(hello.ID, hello.Name) {
 		_ = writeJSON(conn, &Welcome{Refused: "pair first"})
-		conn.Close()
 		return nil, fmt.Errorf("untrusted caller %s", hello.Name)
+	}
+	ek, err := mlkem.NewEncapsulationKey768(hello.KEM)
+	if err != nil {
+		_ = writeJSON(conn, &Welcome{Refused: "bad ML-KEM key"})
+		return nil, errors.New("not a belleke hello: bad ML-KEM key")
 	}
 	eph, err := NewEphemeral()
 	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	welcome := &Welcome{Ephemeral: eph.Public[:]}
-	welcome.Signature = me.Sign(welcomeBytes(welcome, &hello, me.ID()))
-	if err := writeJSON(conn, welcome); err != nil {
-		conn.Close()
 		return nil, err
 	}
 	var theirs [32]byte
 	copy(theirs[:], hello.Ephemeral)
-	key, err := eph.Agree(theirs, hello.Nonce, hello.ID, me.ID())
+	xShared, err := eph.Shared(theirs)
 	if err != nil {
-		conn.Close()
+		return nil, err
+	}
+	kemShared, ciphertext := ek.Encapsulate()
+	welcome := &Welcome{Ephemeral: eph.Public[:], Ciphertext: ciphertext}
+	welcome.Signature = me.Sign(welcomeBytes(welcome, &hello, me.ID()))
+	key, err := CallKey(kemShared, xShared, hello.Nonce, handshakeTranscript(welcome, &hello, me.ID()))
+	if err != nil {
 		return nil, err
 	}
 	sealer, err := NewSealer(key, false)
 	if err != nil {
-		conn.Close()
+		return nil, err
+	}
+	if err := writeJSON(conn, welcome); err != nil {
 		return nil, err
 	}
 	_ = conn.SetDeadline(time.Time{})

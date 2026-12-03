@@ -37,11 +37,32 @@ does one thing.
   compared the six-digit fingerprint of the two keys on both screens. An
   unknown caller is refused before anything else is exchanged; you may trust
   it from the pop-up if the digits match.
-- Every call makes fresh X25519 keys on both sides, signed with the device
-  keys together with the other side's id and a nonce. The call key comes from
-  HKDF-SHA256 over that agreement. Control messages (TCP) and sound (UDP) are
-  sealed with ChaCha20-Poly1305, each direction with its own nonce space and a
-  replay window. Only the Go standard library and `golang.org/x/crypto`.
+- Every call agrees a fresh key with a post-quantum hybrid: X25519 and
+  ML-KEM-768 (Go's `crypto/mlkem`) together. The caller sends a fresh X25519
+  share (32 bytes) and a fresh ML-KEM-768 encapsulation key (1184 bytes); the
+  callee answers with its own X25519 share and the ML-KEM ciphertext (1088
+  bytes). Each side signs what it sends with its device key, together with
+  the other side's id, a 16-byte nonce and, for the callee, the caller's whole
+  signed hello.
+- The call key is HKDF-SHA256 over the ML-KEM-768 shared secret followed by
+  the X25519 shared secret (the concatenation combiner of TLS 1.3's
+  X25519MLKEM768), with the nonce as salt and a SHA-256 hash of the whole
+  handshake (both hellos: both ids, the name, both shares, the encapsulation
+  key, the ciphertext) in its info. Breaking X25519 alone or ML-KEM alone does
+  not give the key, so a recording of a call made today cannot be opened by a
+  quantum computer later.
+- Control messages (TCP) and sound (UDP) are sealed with ChaCha20-Poly1305,
+  each direction with its own nonce space and a replay window. A 256-bit key
+  and ChaCha20-Poly1305 are not weakened in a way that matters by a quantum
+  computer. Only the Go standard library and `golang.org/x/crypto`.
+- Not post-quantum: the Ed25519 device keys and their signatures (trust, the
+  six digits, who is calling). They protect against someone pretending to be
+  a device during a call setup, which needs a quantum computer at that
+  moment, not later; what is said in a call stays secret either way.
+- The call protocol is version 2. A device on version 1 (X25519 only, every
+  earlier Belleke) is refused, with no classical fallback: its caller sees "update
+  Belleke on this device", and a call to it says to update Belleke there.
+  Both devices need the new Belleke to call each other.
 - Sound is plain PCM inside the sealed packets (48 kHz, mono, 16-bit): about
   0.8 Mbit/s each way, nothing a home network notices, and no codec library to
   trust or build on three platforms.
@@ -106,7 +127,7 @@ go generate .
 ```
 cmd/belleke          the program and the self-test
 internal/identity    the device key and the six-digit fingerprint
-internal/wire        beacons (discovery), the signed handshake, sealing
+internal/wire        beacons (discovery), the signed hybrid handshake, sealing
 internal/audio       20 ms PCM frames, jitter buffer, miniaudio devices
 internal/call        the call: ring, answer, sound both ways, chat, log
 internal/store       settings, trusted devices, call log, chats (JSON)
@@ -114,7 +135,9 @@ internal/ui          the window (Fyne)
 ```
 
 `go test ./...` covers the key agreement, sealing and replay windows, the
-handshake (including a wrong callee and an untrusted caller), the jitter
+handshake (including a wrong callee, an untrusted caller, a version 1 device
+on either side, wrong field lengths, and a changed or swapped field anywhere
+in the handshake, ML-KEM key and ciphertext included), the jitter
 buffer, the store, and a full call between two engines in one process.
 
 MIT. Not affiliated with Discord.

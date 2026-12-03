@@ -86,3 +86,33 @@ func TestWrongCalleeIdIsNoticed(t *testing.T) {
 		t.Fatal("a different device was accepted as the callee")
 	}
 }
+
+// BenchmarkCallSetup measures one handshake (Dial and Accept) over loopback.
+func BenchmarkCallSetup(b *testing.B) {
+	a, _ := identity.Load(b.TempDir())
+	c, _ := identity.Load(b.TempDir())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if s, err := Accept(conn, c, func(string, string) bool { return true }, 5*time.Second); err == nil {
+				s.Close()
+			}
+		}
+	}()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s, err := Dial(ln.Addr().String(), a, "Ann", c.ID(), 5*time.Second)
+		if err != nil {
+			b.Fatal(err)
+		}
+		s.Close()
+	}
+}

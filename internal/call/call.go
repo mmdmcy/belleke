@@ -104,7 +104,7 @@ func (e *Engine) Start() error {
 }
 
 func (e *Engine) beacon() wire.Beacon {
-	return wire.Beacon{Belleke: 1, Name: e.Store.Settings().Name, ID: e.Me.ID(), TCP: e.TCPPort(), UDP: e.UDPPort()}
+	return wire.Beacon{Belleke: 1, Proto: wire.Protocol, Name: e.Store.Settings().Name, ID: e.Me.ID(), TCP: e.TCPPort(), UDP: e.UDPPort()}
 }
 
 // TCPPort and UDPPort are what we listen on.
@@ -224,14 +224,17 @@ func (e *Engine) Call(peerID string) error {
 	if !ok {
 		return errors.New("trust this device first")
 	}
-	addr, port := "", 0
+	addr, port, proto := "", 0, 0
 	for _, s := range e.Devices() {
 		if s.ID == peerID {
-			addr, port = s.Addr.String(), s.TCP
+			addr, port, proto = s.Addr.String(), s.TCP, s.Proto
 		}
 	}
 	if addr == "" {
 		return fmt.Errorf("%s is not on this network right now", peer.Name)
+	}
+	if proto < wire.Protocol {
+		return fmt.Errorf("%s runs an old Belleke (protocol 1, not post-quantum): update Belleke there to call it", peer.Name)
 	}
 	return e.CallAddr(peerID, net.JoinHostPort(addr, strconv.Itoa(port)))
 }

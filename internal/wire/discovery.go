@@ -13,8 +13,12 @@ const DiscoveryPort = 47547
 
 // Beacon is what a device says about itself every two seconds, in a UDP
 // broadcast. Nothing in it is secret: the public key is the device's name.
+// Belleke is the beacon's own format, still 1, so devices on an older call
+// protocol keep seeing newer ones (and get told to update when they call);
+// Proto is the call protocol, absent (0) on devices from before protocol 2.
 type Beacon struct {
 	Belleke int    `json:"belleke"`
+	Proto   int    `json:"proto,omitempty"`
 	Name    string `json:"name"`
 	ID      string `json:"id"`
 	TCP     int    `json:"tcp"`

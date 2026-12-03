@@ -4,16 +4,21 @@
 //
 // Trust: a device is known by its Ed25519 key (package identity). A call is
 // only set up between two devices that have trusted each other once (they
-// compared the six-digit fingerprint). For each call both sides make a fresh
-// X25519 key pair, sign it with their device key together with the other
-// side's name and a nonce, and derive the call key with HKDF-SHA256 from the
-// X25519 agreement. Everything after that is ChaCha20-Poly1305: control
-// messages over TCP, sound over UDP, each direction with its own nonce space,
-// so nothing can be replayed or reflected. Only the Go standard library and
-// golang.org/x/crypto are used.
+// compared the six-digit fingerprint). For each call the caller makes a fresh
+// X25519 key pair and a fresh ML-KEM-768 key pair and sends both public
+// halves; the callee answers with its own fresh X25519 key and an ML-KEM
+// ciphertext for the caller's key. Each side signs what it sends with its
+// device key, together with the other side's id, a nonce and (the callee)
+// everything the caller sent. The call key comes from HKDF-SHA256 over both
+// shared secrets and a hash of the whole handshake (see CallKey): breaking
+// X25519 alone or ML-KEM-768 alone does not give the key. Everything after
+// that is ChaCha20-Poly1305: control messages over TCP, sound over UDP, each
+// direction with its own nonce space, so nothing can be replayed or
+// reflected. Only the Go standard library and golang.org/x/crypto are used.
 package wire
 
 import (
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -55,24 +60,44 @@ func NewEphemeral() (*Ephemeral, error) {
 	return &e, nil
 }
 
-// Agree derives the 32-byte call key from our ephemeral private key, their
-// ephemeral public key, the call nonce and both device ids (so a key is bound
-// to exactly this pair and this call).
-func (e *Ephemeral) Agree(theirs [32]byte, nonce []byte, idA, idB string) ([]byte, error) {
+// Shared is the X25519 agreement of our ephemeral private key with their
+// ephemeral public key. An all-zero result (a low-order peer key) is refused.
+func (e *Ephemeral) Shared(theirs [32]byte) ([]byte, error) {
 	shared, err := curve25519.X25519(e.private[:], theirs[:])
 	if err != nil {
 		return nil, err
 	}
-	allZero := true
+	var acc byte
 	for _, b := range shared {
-		if b != 0 {
-			allZero = false
-		}
+		acc |= b
 	}
-	if allZero {
+	if acc == 0 {
 		return nil, errors.New("weak peer key")
 	}
-	reader := hkdf.New(sha256.New, shared, nonce, []byte("belleke call v1\n"+idA+"\n"+idB))
+	return shared, nil
+}
+
+// CallKey derives the 32-byte call key from the two shared secrets of one
+// call, the call nonce and the transcript of the handshake.
+//
+// The combiner is the one of TLS 1.3's X25519MLKEM768 hybrid
+// (draft-ietf-tls-ecdhe-mlkem): the input keying material is the ML-KEM-768
+// shared secret followed by the X25519 shared secret, a plain concatenation of
+// two fixed-length secrets, so the key stays secret while either one does.
+// As TLS binds its key schedule to the transcript hash, the HKDF info here
+// carries SHA-256 of the transcript: both signed hellos, which hold both
+// device ids, the caller's name, both X25519 shares, the ML-KEM encapsulation
+// key, the ML-KEM ciphertext and the nonce. The nonce is HKDF's salt.
+func CallKey(mlkemShared, x25519Shared, nonce, transcript []byte) ([]byte, error) {
+	if len(mlkemShared) != mlkem.SharedKeySize || len(x25519Shared) != curve25519.PointSize {
+		return nil, errors.New("bad shared secret length")
+	}
+	ikm := make([]byte, 0, len(mlkemShared)+len(x25519Shared))
+	ikm = append(ikm, mlkemShared...)
+	ikm = append(ikm, x25519Shared...)
+	th := sha256.Sum256(transcript)
+	info := append([]byte("belleke call v2 mlkem768x25519\n"), th[:]...)
+	reader := hkdf.New(sha256.New, ikm, nonce, info)
 	key := make([]byte, chacha20poly1305.KeySize)
 	if _, err := io.ReadFull(reader, key); err != nil {
 		return nil, err
@@ -83,15 +108,15 @@ func (e *Ephemeral) Agree(theirs [32]byte, nonce []byte, idA, idB string) ([]byt
 // Sealer seals and opens for one call. `initiator` decides which nonce bytes
 // are ours.
 type Sealer struct {
-	aead      interface {
+	aead interface {
 		Seal(dst, nonce, plaintext, additionalData []byte) []byte
 		Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error)
 	}
-	initiator    bool
-	controlOut   atomic.Uint64
-	audioOut     atomic.Uint64
-	controlIn    uint64
-	audioWindow  replayWindow
+	initiator   bool
+	controlOut  atomic.Uint64
+	audioOut    atomic.Uint64
+	controlIn   uint64
+	audioWindow replayWindow
 }
 
 // NewSealer wraps a call key.
